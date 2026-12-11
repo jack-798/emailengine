@@ -4,7 +4,8 @@
 // moving: no EXISTS arrives, and FETCH or SEARCH on that session answer from the frozen view, so
 // the account stays "connected" and receives nothing until it reconnects. Observed on a Zoho
 // hosted mailbox for more than nine days, while LIST and STATUS of other folders kept answering
-// OK every resync pass. stale-view.js decides when a second connection looks at the main mailbox
+// OK every resync pass. Feishu Mail sessions miss single arrivals the same check catches.
+// stale-view.js decides when a second connection looks at the main mailbox
 // and when what it sees is reason enough to drop the primary connection.
 //
 // Pure: no Redis, no connections - the module under test is dependency-free.
@@ -12,7 +13,7 @@
 const test = require('node:test');
 const assert = require('node:assert').strict;
 
-const { knownUidNext, planStaleViewProbe, evaluateStaleViewProbe, STALE_CONFIRMATIONS } = require('../lib/email-client/imap/stale-view');
+const { knownUidNext, planStaleViewProbe, evaluateStaleViewProbe, staleCheckInterval, STALE_CONFIRMATIONS } = require('../lib/email-client/imap/stale-view');
 
 const MINUTE = 60 * 1000;
 const INTERVAL = 60 * MINUTE;
@@ -159,4 +160,52 @@ test('evaluateStaleViewProbe', async t => {
         const state = { checkedAt: 0, uidNext: 100, confirmations: 1 };
         assert.deepEqual(evaluateStaleViewProbe(state, known(false), server(167), INTERVAL), { stale: false, ahead: false, state: null });
     });
+});
+
+test('staleCheckInterval', async t => {
+    const FEISHU_INTERVAL = 5 * MINUTE;
+
+    await t.test('runs on Feishu and Lark hosts when the environment does not set it', () => {
+        assert.equal(staleCheckInterval('imap.feishu.cn', null), FEISHU_INTERVAL);
+        assert.equal(staleCheckInterval('IMAP.FEISHU.CN', null), FEISHU_INTERVAL);
+        assert.equal(staleCheckInterval('imap.larksuite.com', null), FEISHU_INTERVAL);
+    });
+
+    await t.test('stays off on every other host when the environment does not set it', () => {
+        for (const host of ['imap.gmail.com', 'imappro.zoho.com', 'imap.notfeishu.cn', 'imap.feishu.cn.example.com', '', undefined]) {
+            assert.equal(staleCheckInterval(host, null), 0, String(host));
+        }
+    });
+
+    await t.test('an interval from the environment applies to every host', () => {
+        assert.equal(staleCheckInterval('imappro.zoho.com', INTERVAL), INTERVAL);
+        assert.equal(staleCheckInterval('imap.feishu.cn', INTERVAL), INTERVAL);
+    });
+
+    await t.test('0 from the environment switches it off everywhere, the provider defaults included', () => {
+        assert.equal(staleCheckInterval('imap.feishu.cn', 0), 0);
+        assert.equal(staleCheckInterval('imappro.zoho.com', 0), 0);
+    });
+});
+
+test('a missed arrival is caught on a session that stays healthy', () => {
+    // Feishu: the primary fetched UID 100, UID 101 arrived without the primary ever fetching it, and
+    // nothing else arrived. The session is not frozen - a later arrival would bring both - but on a
+    // quiet mailbox that can take hours. The server's UIDNEXT stays ahead of what the primary knows,
+    // so the second probe reconnects
+    const interval = staleCheckInterval('imap.feishu.cn', null);
+    const knownNext = knownUidNext(101, 101);
+
+    let plan = planStaleViewProbe(null, knownNext, 0, interval);
+    assert.equal(plan.probe, false);
+
+    plan = planStaleViewProbe(plan.state, knownNext, interval, interval);
+    assert.equal(plan.probe, true);
+    let result = evaluateStaleViewProbe(plan.state, known(knownNext), server(102), interval);
+    assert.deepEqual([result.ahead, result.stale], [true, false]);
+
+    plan = planStaleViewProbe(result.state, knownNext, 2 * interval, interval);
+    assert.equal(plan.probe, true);
+    result = evaluateStaleViewProbe(plan.state, known(knownNext), server(102), 2 * interval);
+    assert.equal(result.stale, true);
 });
